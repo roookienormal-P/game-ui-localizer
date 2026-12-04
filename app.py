@@ -1,12 +1,14 @@
-"""Self-hosted game UI localization API backed by Volcengine Ark."""
+"""Self-hosted game UI localization API with configurable model providers."""
 import base64
 import binascii
 import hmac
 import io
 import json
 import os
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from PIL import Image, ImageOps
 
@@ -20,18 +22,70 @@ MAX_BODY = 12 * 1024 * 1024
 Image.MAX_IMAGE_PIXELS = 16_000_000
 
 
-def ark(endpoint, payload):
-    request = Request(
-        ARK + endpoint,
-        data=json.dumps(payload).encode(),
-        headers={
-            "Authorization": "Bearer " + os.environ["ARK_API_KEY"],
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    with urlopen(request, timeout=90) as response:
-        return json.loads(response.read(32 * 1024 * 1024 + 1))
+OPENAI = "https://api.openai.com/v1"
+SUPPORTED = {
+    "VISION": {"ark", "openai", "openai-compatible"},
+    "IMAGE": {"ark", "openai"},
+}
+
+
+class ModelError(Exception):
+    """The configured provider could not produce a usable result."""
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+@dataclass(frozen=True)
+class Provider:
+    kind: str
+    base_url: str
+    api_key: str
+    model: str
+
+    def request(self, endpoint, payload):
+        request = Request(
+            self.base_url + endpoint,
+            data=json.dumps({"model": self.model, **payload}).encode(),
+            headers={
+                "Authorization": "Bearer " + self.api_key,
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        limit = 32 * 1024 * 1024
+        try:
+            with build_opener(NoRedirect()).open(request, timeout=90) as response:
+                body = response.read(limit + 1)
+            if len(body) > limit:
+                raise ModelError("Model response exceeds 32 MiB.")
+            return json.loads(body)
+        except (OSError, ValueError) as error:
+            raise ModelError("Model request failed or returned invalid JSON.") from error
+
+
+def provider(stage):
+    kind = os.getenv(stage + "_PROVIDER", "ark")
+    if kind not in SUPPORTED[stage]:
+        raise ValueError(f"Unsupported {stage}_PROVIDER: {kind}")
+    if kind == "ark":
+        default_url, default_key, default_model = ARK, "ARK_API_KEY", "ARK_" + stage + "_MODEL"
+    elif kind == "openai":
+        default_url, default_key, default_model = OPENAI, "OPENAI_API_KEY", "OPENAI_" + stage + "_MODEL"
+    else:
+        default_url, default_key, default_model = "", "", ""
+
+    base_url = (os.getenv(stage + "_BASE_URL") or default_url).rstrip("/")
+    api_key = os.getenv(stage + "_API_KEY") or (os.getenv(default_key) if default_key else None)
+    model = os.getenv(stage + "_MODEL") or (os.getenv(default_model) if default_model else None)
+    parsed = urlsplit(base_url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError(f"{stage}_BASE_URL must be an HTTPS API base URL without credentials, query or fragment.")
+    if not api_key or not model:
+        raise ValueError(f"Set {stage}_API_KEY and {stage}_MODEL or their provider-specific equivalents.")
+    return Provider(kind, base_url, api_key, model)
 
 
 def png_bytes(image):
@@ -52,7 +106,7 @@ def input_image(encoded):
         raise ValueError("Invalid image.") from error
 
 
-def localize(data, translate_only):
+def localize(data, translate_only, vision, editor):
     if not isinstance(data, dict) or data.get("language") not in LANGUAGES:
         raise ValueError("Choose a supported language.")
     image = input_image(data.get("image_base64"))
@@ -64,8 +118,7 @@ def localize(data, translate_only):
     ):
         raise ValueError("translation must contain 1–4000 characters.")
     if translation is None or translate_only:
-        result = ark("/chat/completions", {
-            "model": os.environ["ARK_VISION_MODEL"],
+        result = vision.request("/chat/completions", {
             "messages": [{"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": reference}},
                 {"type": "text", "text": (
@@ -74,26 +127,38 @@ def localize(data, translate_only):
                 )},
             ]}],
         })
-        translation = result["choices"][0]["message"]["content"].strip()
+        try:
+            translation = result["choices"][0]["message"]["content"].strip()
+        except (KeyError, IndexError, AttributeError, TypeError) as error:
+            raise ModelError("The vision model returned an invalid response.") from error
         if not translation or translation == "NO_TEXT":
             raise ValueError("No translatable text was returned.")
     if translate_only:
         return {"translation": translation}
 
-    result = ark("/images/generations", {
-        "model": os.environ["ARK_IMAGE_MODEL"],
-        "image": reference,
-        "prompt": (
-            f"Replace the Chinese text in this game UI with the following {language} lines. "
-            "Keep the illustrations, colors, controls and layout. Render the supplied wording exactly.\n"
-            + translation
-        ),
-        "size": "2K",
-        "response_format": "b64_json",
-    })
-    raw = base64.b64decode(result["data"][0]["b64_json"], validate=True)
-    with Image.open(io.BytesIO(raw)) as generated:
-        resized = generated.convert("RGBA").resize(image.size, Image.Resampling.LANCZOS)
+    prompt = (
+        f"Replace the Chinese text in this game UI with the following {language} lines. "
+        "Keep the illustrations, colors, controls and layout. Render the supplied wording exactly.\n"
+        + translation
+    )
+    if editor.kind == "ark":
+        result = editor.request("/images/generations", {
+            "image": reference, "prompt": prompt, "size": "2K", "response_format": "b64_json",
+        })
+    else:
+        if len(reference) > 20 * 1024 * 1024:
+            raise ValueError("PNG reference exceeds the OpenAI image edit data URL limit.")
+        result = editor.request("/images/edits", {
+            "images": [{"image_url": reference}], "prompt": prompt,
+        })
+    try:
+        raw = base64.b64decode(result["data"][0]["b64_json"], validate=True)
+        with Image.open(io.BytesIO(raw)) as generated:
+            if generated.width * generated.height > Image.MAX_IMAGE_PIXELS:
+                raise ModelError("The image model returned too many pixels.")
+            resized = generated.convert("RGBA").resize(image.size, Image.Resampling.LANCZOS)
+    except (KeyError, IndexError, TypeError, ValueError, OSError, Image.DecompressionBombError) as error:
+        raise ModelError("The image model returned an invalid image.") from error
     return {
         "translation": translation, "width": image.width, "height": image.height,
         "mime_type": "image/png", "image_base64": base64.b64encode(png_bytes(resized)).decode(),
@@ -134,23 +199,32 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict) or not isinstance(data.get("language"), str):
                 raise ValueError("Provide a JSON object with a language string.")
-            result = localize(data, self.path == "/v1/translate")
+            result = localize(data, self.path == "/v1/translate", self.server.vision, self.server.editor)
         except (ValueError, UnicodeError) as error:
             return self.reply(400, {"error": str(error) if type(error) is ValueError else "Invalid request or image."})
-        except (OSError, KeyError, IndexError, AttributeError, TypeError):
+        except ModelError:
             return self.reply(502, {"error": "Model service failed or returned an invalid response."})
         self.reply(200, result)
 
 
-if __name__ == "__main__":
-    required = ("ARK_API_KEY", "ARK_VISION_MODEL", "ARK_IMAGE_MODEL", "LOCALIZER_TOKEN")
-    missing = [key for key in required if not os.environ.get(key)]
-    if missing:
-        raise SystemExit("Missing environment variables: " + ", ".join(missing))
-    class Server(HTTPServer):
-        def get_request(self):
-            connection, address = super().get_request()
-            connection.settimeout(20)
-            return connection, address
+class Server(HTTPServer):
+    def __init__(self, address, vision, editor):
+        self.vision = vision
+        self.editor = editor
+        super().__init__(address, Handler)
 
-    Server((os.getenv("HOST", "127.0.0.1"), int(os.getenv("PORT", "8000"))), Handler).serve_forever()
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(20)
+        return connection, address
+
+
+if __name__ == "__main__":
+    if not os.environ.get("LOCALIZER_TOKEN"):
+        raise SystemExit("Set LOCALIZER_TOKEN before starting the server.")
+    try:
+        vision, editor = provider("VISION"), provider("IMAGE")
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+    address = (os.getenv("HOST", "127.0.0.1"), int(os.getenv("PORT", "8000")))
+    Server(address, vision, editor).serve_forever()
