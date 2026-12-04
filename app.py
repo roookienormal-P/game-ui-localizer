@@ -2,12 +2,13 @@
 import base64
 import binascii
 import hmac
+from importlib import import_module
 import io
 import json
 import os
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from PIL import Image, ImageOps
@@ -23,9 +24,11 @@ Image.MAX_IMAGE_PIXELS = 16_000_000
 
 
 OPENAI = "https://api.openai.com/v1"
+GEMINI = "https://generativelanguage.googleapis.com/v1beta"
+DEEPSEEK = "https://api.deepseek.com"
 SUPPORTED = {
-    "VISION": {"ark", "openai", "openai-compatible"},
-    "IMAGE": {"ark", "openai"},
+    "VISION": {"ark", "openai", "openai-compatible", "gemini", "deepseek"},
+    "IMAGE": {"ark", "openai", "openai-compatible", "gemini"},
 }
 
 
@@ -46,11 +49,16 @@ class Provider:
     model: str
 
     def request(self, endpoint, payload):
+        if self.kind == "gemini":
+            authorization = {"x-goog-api-key": self.api_key}
+        else:
+            authorization = {"Authorization": "Bearer " + self.api_key}
+            payload = {"model": self.model, **payload}
         request = Request(
             self.base_url + endpoint,
-            data=json.dumps({"model": self.model, **payload}).encode(),
+            data=json.dumps(payload).encode(),
             headers={
-                "Authorization": "Bearer " + self.api_key,
+                **authorization,
                 "Content-Type": "application/json",
             },
             method="POST",
@@ -66,12 +74,93 @@ class Provider:
             raise ModelError("Model request failed or returned invalid JSON.") from error
 
 
+    def gemini_parts(self, prompt, png, output):
+        result = self.request("/models/" + quote(self.model, safe="") + ":generateContent", {
+            "contents": [{"role": "user", "parts": [
+                {"text": prompt},
+                {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(png).decode()}},
+            ]}],
+            "generationConfig": {"responseModalities": output},
+        })
+        return result["candidates"][0]["content"]["parts"]
+
+    def translate(self, prompt, png):
+        try:
+            if self.kind == "gemini":
+                return "\n".join(
+                    part["text"] for part in self.gemini_parts(prompt, png, ["TEXT"])
+                    if "text" in part and not part.get("thought")
+                )
+            result = self.request("/chat/completions", {
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": data_url(png)}},
+                    {"type": "text", "text": prompt},
+                ]}],
+            })
+            return result["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as error:
+            raise ModelError("The vision model returned an invalid response.") from error
+
+    def edit(self, prompt, png):
+        try:
+            if self.kind == "gemini":
+                encoded = next(
+                    part["inlineData"]["data"]
+                    for part in self.gemini_parts(prompt, png, ["TEXT", "IMAGE"])
+                    if not part.get("thought") and part.get("inlineData", {}).get("mimeType", "").startswith("image/")
+                )
+            elif self.kind == "ark":
+                result = self.request("/images/generations", {
+                    "image": data_url(png), "prompt": prompt, "size": "2K", "response_format": "b64_json",
+                })
+                encoded = result["data"][0]["b64_json"]
+            else:
+                reference = data_url(png)
+                if len(reference) > 20 * 1024 * 1024:
+                    raise ModelError("PNG reference exceeds the image edit data URL limit.")
+                result = self.request("/images/edits", {
+                    "images": [{"image_url": reference}], "prompt": prompt,
+                })
+                encoded = result["data"][0]["b64_json"]
+            return base64.b64decode(encoded, validate=True)
+        except (KeyError, IndexError, TypeError, ValueError, StopIteration) as error:
+            raise ModelError("The image model returned an invalid response.") from error
+
+
+def data_url(png):
+    return "data:image/png;base64," + base64.b64encode(png).decode()
+
+
+def load_adapter(spec, stage):
+    module_name, separator, attribute = spec.partition(":")
+    if not separator or not module_name or not attribute.isidentifier():
+        raise ValueError(f"Set {stage}_ADAPTER to module:function.")
+    try:
+        function = getattr(import_module(module_name), attribute)
+    except (ImportError, AttributeError) as error:
+        raise ValueError(f"Cannot load {stage}_ADAPTER.") from error
+    if not callable(function):
+        raise ValueError(f"{stage}_ADAPTER must point to a function.")
+
+    def call(prompt, png):
+        try:
+            return function(prompt, png)
+        except Exception as error:
+            raise ModelError(f"{stage.lower()} adapter failed.") from error
+
+    return call
+
+
 def provider(stage):
     kind = os.getenv(stage + "_PROVIDER", "ark")
     if kind not in SUPPORTED[stage]:
         raise ValueError(f"Unsupported {stage}_PROVIDER: {kind}")
     if kind == "ark":
         default_url, default_key, default_model = ARK, "ARK_API_KEY", "ARK_" + stage + "_MODEL"
+    elif kind == "gemini":
+        default_url, default_key, default_model = GEMINI, "GEMINI_API_KEY", "GEMINI_" + stage + "_MODEL"
+    elif kind == "deepseek":
+        default_url, default_key, default_model = DEEPSEEK, "DEEPSEEK_API_KEY", "DEEPSEEK_VISION_MODEL"
     elif kind == "openai":
         default_url, default_key, default_model = OPENAI, "OPENAI_API_KEY", "OPENAI_" + stage + "_MODEL"
     else:
@@ -86,6 +175,14 @@ def provider(stage):
     if not api_key or not model:
         raise ValueError(f"Set {stage}_API_KEY and {stage}_MODEL or their provider-specific equivalents.")
     return Provider(kind, base_url, api_key, model)
+
+
+def model_operation(stage):
+    spec = os.getenv(stage + "_ADAPTER")
+    if spec:
+        return load_adapter(spec, stage)
+    config = provider(stage)
+    return config.translate if stage == "VISION" else config.edit
 
 
 def png_bytes(image):
@@ -111,28 +208,23 @@ def localize(data, translate_only, vision, editor):
         raise ValueError("Choose a supported language.")
     image = input_image(data.get("image_base64"))
     language = LANGUAGES[data["language"]]
-    reference = "data:image/png;base64," + base64.b64encode(png_bytes(image)).decode()
+    png = png_bytes(image)
     translation = data.get("translation")
     if translation is not None and (
         not isinstance(translation, str) or not translation.strip() or len(translation) > 4000
     ):
         raise ValueError("translation must contain 1–4000 characters.")
     if translation is None or translate_only:
-        result = vision.request("/chat/completions", {
-            "messages": [{"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": reference}},
-                {"type": "text", "text": (
-                    f"Read the visible Simplified Chinese game UI text and translate it into {language}. "
-                    "Return only the translated lines in reading order. If no text exists, return NO_TEXT."
-                )},
-            ]}],
-        })
-        try:
-            translation = result["choices"][0]["message"]["content"].strip()
-        except (KeyError, IndexError, AttributeError, TypeError) as error:
-            raise ModelError("The vision model returned an invalid response.") from error
-        if not translation or translation == "NO_TEXT":
-            raise ValueError("No translatable text was returned.")
+        prompt = (
+            f"Read the visible Simplified Chinese game UI text and translate it into {language}. "
+            "Return only the translated lines in reading order. If no text exists, return NO_TEXT."
+        )
+        translated = vision(prompt, png)
+        if not isinstance(translated, str):
+            raise ModelError("The vision model returned invalid text.")
+        translation = translated.strip()
+        if not translation or translation == "NO_TEXT" or len(translation) > 4000:
+            raise ModelError("The vision model returned no usable translation.")
     if translate_only:
         return {"translation": translation}
 
@@ -141,18 +233,10 @@ def localize(data, translate_only, vision, editor):
         "Keep the illustrations, colors, controls and layout. Render the supplied wording exactly.\n"
         + translation
     )
-    if editor.kind == "ark":
-        result = editor.request("/images/generations", {
-            "image": reference, "prompt": prompt, "size": "2K", "response_format": "b64_json",
-        })
-    else:
-        if len(reference) > 20 * 1024 * 1024:
-            raise ValueError("PNG reference exceeds the OpenAI image edit data URL limit.")
-        result = editor.request("/images/edits", {
-            "images": [{"image_url": reference}], "prompt": prompt,
-        })
     try:
-        raw = base64.b64decode(result["data"][0]["b64_json"], validate=True)
+        raw = editor(prompt, png)
+        if not isinstance(raw, bytes) or len(raw) > 32 * 1024 * 1024:
+            raise ModelError("The image model returned invalid or oversized image data.")
         with Image.open(io.BytesIO(raw)) as generated:
             if generated.width * generated.height > Image.MAX_IMAGE_PIXELS:
                 raise ModelError("The image model returned too many pixels.")
@@ -223,7 +307,7 @@ if __name__ == "__main__":
     if not os.environ.get("LOCALIZER_TOKEN"):
         raise SystemExit("Set LOCALIZER_TOKEN before starting the server.")
     try:
-        vision, editor = provider("VISION"), provider("IMAGE")
+        vision, editor = model_operation("VISION"), model_operation("IMAGE")
     except ValueError as error:
         raise SystemExit(str(error)) from error
     address = (os.getenv("HOST", "127.0.0.1"), int(os.getenv("PORT", "8000")))
