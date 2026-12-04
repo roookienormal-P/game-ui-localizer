@@ -26,6 +26,7 @@ Image.MAX_IMAGE_PIXELS = 16_000_000
 OPENAI = "https://api.openai.com/v1"
 GEMINI = "https://generativelanguage.googleapis.com/v1beta"
 DEEPSEEK = "https://api.deepseek.com"
+GEMINI_DEFAULT_MODELS = {"VISION": "gemini-3.1-flash-lite", "IMAGE": "gemini-3.1-flash-image"}
 SUPPORTED = {
     "VISION": {"ark", "openai", "openai-compatible", "gemini", "deepseek"},
     "IMAGE": {"ark", "openai", "openai-compatible", "gemini"},
@@ -152,7 +153,9 @@ def load_adapter(spec, stage):
 
 
 def provider(stage):
-    kind = os.getenv(stage + "_PROVIDER", "ark")
+    shared_key = os.getenv("MODEL_API_KEY")
+    shared_provider = os.getenv("MODEL_PROVIDER") or ("gemini" if shared_key else "ark")
+    kind = os.getenv(stage + "_PROVIDER") or shared_provider
     if kind not in SUPPORTED[stage]:
         raise ValueError(f"Unsupported {stage}_PROVIDER: {kind}")
     if kind == "ark":
@@ -167,8 +170,14 @@ def provider(stage):
         default_url, default_key, default_model = "", "", ""
 
     base_url = (os.getenv(stage + "_BASE_URL") or default_url).rstrip("/")
-    api_key = os.getenv(stage + "_API_KEY") or (os.getenv(default_key) if default_key else None)
+    api_key = os.getenv(stage + "_API_KEY")
+    if not api_key and kind == shared_provider:
+        api_key = shared_key
+    if not api_key and default_key:
+        api_key = os.getenv(default_key)
     model = os.getenv(stage + "_MODEL") or (os.getenv(default_model) if default_model else None)
+    if not model and kind == "gemini":
+        model = GEMINI_DEFAULT_MODELS[stage]
     parsed = urlsplit(base_url)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ValueError(f"{stage}_BASE_URL must be an HTTPS API base URL without credentials, query or fragment.")
@@ -283,7 +292,11 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict) or not isinstance(data.get("language"), str):
                 raise ValueError("Provide a JSON object with a language string.")
-            result = localize(data, self.path == "/v1/translate", self.server.vision, self.server.editor)
+            mode = data.get("mode", "image")
+            if mode not in ("image", "translate"):
+                raise ValueError("mode must be image or translate.")
+            translate_only = self.path == "/v1/translate" or mode == "translate"
+            result = localize(data, translate_only, self.server.vision, self.server.editor)
         except (ValueError, UnicodeError) as error:
             return self.reply(400, {"error": str(error) if type(error) is ValueError else "Invalid request or image."})
         except ModelError:
